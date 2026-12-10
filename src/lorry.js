@@ -1,5 +1,7 @@
 import errors from './errors.js'
 
+const protectedMergeKeys = new Set(['__proto__', 'constructor', 'prototype'])
+
 
 // The Lorry class is designed to manage key-value pair data, providing 
 // methods for merging, replacing, resetting, and error handling.
@@ -30,10 +32,7 @@ class Lorry {
 	
 	#createProtectedProxy() {
 		
-		const proto = Object.getPrototypeOf(this)
-		const methodNames = new Set(
-			Object.getOwnPropertyNames(proto).filter(k => typeof this[k] === 'function')
-		)
+		const methodNames = this.#methodNames()
 		
 		const logBlocked = (kind, prop) => {
 			if (this.#OPT.errorLogging || this.#OPT.verbose) {
@@ -43,12 +42,19 @@ class Lorry {
 		
 		const target = this
 	
-		return new Proxy(target, {
+		const proxy = new Proxy(target, {
 			
-			// 🔑 Make methods run with `this === target` (has #OPT)
 			get(t, prop, receiver) {
 				const value = Reflect.get(t, prop, receiver)
-				return (typeof value === 'function') ? value.bind(t) : value
+				if (typeof value !== 'function') return value
+
+				const descriptor = Object.getOwnPropertyDescriptor(t, prop)
+				if (descriptor?.configurable === false && descriptor.writable === false) return value
+
+				return (...args) => {
+					const result = Reflect.apply(value, t, args)
+					return result === t ? proxy : result
+				}
 			},
 			
 			set(t, prop, value, receiver) {
@@ -75,25 +81,32 @@ class Lorry {
 				return Reflect.deleteProperty(t, prop)
 			}
 		})
+		return proxy
 	}
 	
-	// The _cleanObj() method takes an object as an argument and removes
-	// any keys from it that match method names in the Lorry class, preventing 
-	// overriding of class methods.
-	_cleanObj(obj) {
-		
-		// Get the property names of the prototype, including its methods.
-		const instanceProps = Object.getOwnPropertyNames(Object.getPrototypeOf(this));
-		
-		// Remove any property from obj that matches a method of the instance.
-		instanceProps.forEach(item => { 
-			if(typeof this[item] === 'function') {
-				delete obj[item]
+	#methodNames() {
+		const methods = new Set()
+		for (let prototype = Object.getPrototypeOf(this); prototype && prototype !== Object.prototype; prototype = Object.getPrototypeOf(prototype)) {
+			for (const name of Reflect.ownKeys(prototype)) {
+				if (typeof Object.getOwnPropertyDescriptor(prototype, name).value === 'function') {
+					methods.add(name)
+				}
 			}
-		})
-		
-		return obj
-		
+		}
+
+		return methods
+	}
+
+	// Filter top-level method names without removing them from the caller's object.
+	_cleanObj(obj) {
+		if (!this._isObject(obj)) return obj
+
+		const methods = this.#methodNames()
+		return Object.fromEntries(
+			Object.keys(obj)
+				.filter(key => !methods.has(key) && !protectedMergeKeys.has(key))
+				.map(key => [key, obj[key]])
+		)
 	}
 	
 	// A helper function to check if a value is an object (but not an array).
@@ -103,46 +116,105 @@ class Lorry {
 	
 	// Deep merge two or more javascript objects.
 	_merge(target, ...sources) {
-		
-		sources.forEach(source => {
-			if (this._isObject(source)) {
-				Object.keys(source).forEach(key => {
-					if (this._isObject(source[key])) {
-						if (!target[key]) {
-							target[key] = {};
-						}
-						this._merge(target[key], source[key]);
-					} else {
-						target[key] = source[key];
-					}
-				});
+		const ancestors = new WeakSet()
+		const changes = []
+
+		const mergeSource = (destination, source, fields = source) => {
+			ancestors.add(source)
+
+			for (const key of Object.keys(fields)) {
+				if (protectedMergeKeys.has(key)) continue
+
+				const incoming = fields[key]
+				if (ancestors.has(incoming)) continue
+
+				const descriptor = Object.getOwnPropertyDescriptor(destination, key)
+				let value = incoming
+
+				if (this._isObject(incoming)) {
+					const current = descriptor?.value
+					value = this._isObject(current) ? current : {}
+					mergeSource(value, incoming)
+					if (value === current) continue
+				}
+
+				if (descriptor && !Object.hasOwn(descriptor, 'value')) {
+					if (!descriptor.set) throw new TypeError(`Cannot merge into getter-only property "${key}"`)
+					Reflect.apply(descriptor.set, destination, [value])
+					continue
+				}
+
+				Object.defineProperty(destination, key, {
+					value,
+					enumerable: descriptor?.enumerable ?? true,
+					configurable: descriptor?.configurable ?? true,
+					writable: descriptor?.writable ?? true
+				})
+				changes.push({ destination, key, descriptor })
 			}
-		});
-		
-		return target;
-		
+
+			ancestors.delete(source)
+		}
+
+		try {
+			for (const source of sources) {
+				if (!this._isObject(source)) continue
+				mergeSource(target, source, this._cleanObj(source))
+			}
+		} catch (error) {
+			const rollbackErrors = []
+			for (const { destination, key, descriptor } of changes.reverse()) {
+				try {
+					if (descriptor) {
+						Object.defineProperty(destination, key, descriptor)
+					} else {
+						delete destination[key]
+					}
+				} catch (rollbackError) {
+					rollbackErrors.push(rollbackError)
+				}
+			}
+			if (rollbackErrors.length > 0) {
+				throw new AggregateError([error, ...rollbackErrors], 'Merge failed and some writes could not be rolled back')
+			}
+			throw error
+		}
+
+		return target
 	}
 	
 	
-	_verbose(msg) {
-		if(this.#OPT.verbose){
-			console.log(
-				`${this.#OPT.name} › ${msg}`
-			)
+	_verbose(message, format) {
+		if (!this.#OPT.verbose) return
+
+		if (format) {
+			let detail
+			try {
+				detail = format()
+			} catch {
+				detail = '[unserializable data]'
+			}
+			message = `${message} › ${detail}`
 		}
+
+		console.log(`${this.#OPT.name} › ${message}`)
 	}
 
 
 	// The Flash() method sets a flash message on the instance.
 	Flash(title, message, fields){
 		
-		let isEmpty = v => v == null || (typeof v === 'string' ? v.trim() === '' : v === '');
-		let isGet = (isEmpty(title) && isEmpty(message))
-		let session = this.#OPT.session || null
-		let id = this.#OPT.id
-		
-		if(session && !session.flash){
-			session.flash = {}
+		const isGet = arguments.length === 0
+		const { session, id } = this.#OPT
+		let store = session && Object.getOwnPropertyDescriptor(session, 'flash')?.value
+
+		if (isGet) {
+			if (!session) return this
+			const entry = store && Object.getOwnPropertyDescriptor(store, id)
+			if (entry) delete store[id]
+			this.flash = entry?.value
+			this._verbose('Flash', () => JSON.stringify(this.flash))
+			return this
 		}
 		
 		// IF ONLY FIELDS
@@ -165,35 +237,24 @@ class Lorry {
 			title = undefined
 		}
 		
-		if(isGet && session?.flash){
-			
-			this.flash = session.flash[id]
-			delete session.flash[id]
-			
-		} else {
-			
-			this.flash = {
-				title: title,
-				message: message,
-				...fields
+		const flash = Object.fromEntries(
+			Object.entries({ title, message, ...fields }).filter(([, value]) => value !== undefined)
+		)
+
+		if (session) {
+			if (!store) {
+				store = {}
+				Object.defineProperty(session, 'flash', {
+					value: store, writable: true, enumerable: true, configurable: true
+				})
 			}
-			
-			this.flash = Object.fromEntries(
-				Object.entries(this.flash).filter(([_, v]) => v !== undefined)
-			);
-			
+			Object.defineProperty(store, id, {
+				value: flash, writable: true, enumerable: true, configurable: true
+			})
 		}
-		
-		// IF EMPTY FLASH - NOTE: THIS CODE IS NEVER REACHED AT THIS POINT.
-		//if(this.flash && Object.keys(this.flash).length == 0){
-		//	delete this.flash
-		//}
-		
-		if(session && !isGet && this.flash){
-			session.flash[id] = this.flash
-		}
-		
-		this._verbose(`Flash › ${JSON.stringify(this.flash)}`)
+
+		this.flash = flash
+		this._verbose('Flash', () => JSON.stringify(flash))
 		
 		return this
 		
@@ -204,36 +265,42 @@ class Lorry {
 	// the provided object, without overriding methods.
 	Merge(obj = {}){
 		
-		// Clean the pairs object before merging.
-		const cleanObj = this._cleanObj(obj)
-
-		this._merge(this, cleanObj)
+		this._merge(this, obj)
 		
-		this._verbose(`Merge › ${JSON.stringify(obj)}`)
+		this._verbose('Merge', () => JSON.stringify(obj))
 		
 		return this
 		
 	}
 	
 	
-	// The Replace() method resets the instance and then merges it with 
-	// the provided object.
+	// Prepare the new payload before clearing the current one.
 	Replace(obj){
-		
+		const replacement = this._merge(Object.create(null), obj)
+		const descriptors = Object.getOwnPropertyDescriptors(replacement)
+		if (!Object.isExtensible(this) && Object.keys(descriptors).length > 0) {
+			throw new TypeError('Cannot add replacement properties to a non-extensible payload')
+		}
+
 		this.Reset()
-		this.Merge(obj)
+		Object.defineProperties(this, descriptors)
+		this._verbose('Merge', () => JSON.stringify(obj))
 		
 		return this
 		
 	}
 
 
-	// The Reset() method clears all keys from the instance.
+	// Check all own keys before removing any of them.
 	Reset(){
-			
-		// DELETE ALL KEYS
-		for(let item in this){
-			delete this[item]
+		const keys = Reflect.ownKeys(this)
+		const locked = keys.find(key => !Object.getOwnPropertyDescriptor(this, key).configurable)
+		if (locked !== undefined) {
+			throw new TypeError(`Cannot reset non-configurable property "${String(locked)}"`)
+		}
+
+		for (const key of keys) {
+			delete this[key]
 		}
 		
 		this._verbose(`Reset`)

@@ -159,9 +159,18 @@ payload.Merge(obj)
 
 The `Merge()` method performs a **deep merge** of the provided object into the existing instance without overwriting methods or private properties.
 
+The constructor and `Replace()` use the same merge rules:
+
+- Merge skips `__proto__`, `constructor`, and `prototype` at each level it merges. It also filters reserved Lorry method names at the root without deleting them from the input.
+- A nested object merges into an existing own object-valued data property. Otherwise, the merge creates a new own object. Arrays are assigned as values.
+- During recursive object merging, a field that points back to an ancestor is skipped, leaving any existing destination value at that key untouched. Shared objects on separate branches are merged in each branch. The source is left intact, and merge does not inspect array contents.
+- Merge calls an existing own setter with the incoming value or a newly merged object. A getter-only destination rejects the write. Merge does not invoke destination getters or inherited setters.
+- If a merge throws, Lorry restores its earlier data-property writes, including nested writes. Side effects from caller-defined getters, setters, or proxies are outside that rollback. If one of those side effects prevents restoration, Lorry attempts the remaining restorations and reports the original error and rollback errors in an `AggregateError`.
+- A `null` input supplies no fields. `Replace(null)` clears the existing payload.
+
 	payload.Merge({ key3: 'value3' })
 
-If verbose mode is enabled, the merge action will log the merged content.
+If verbose mode is enabled, the merge action logs the supplied input. When an input cannot be serialized as JSON, the log shows `[unserializable data]`.
 
 
 
@@ -172,19 +181,11 @@ If verbose mode is enabled, the merge action will log the merged content.
 payload.Replace(obj)
 ```
 
-`Replace()` first clears all keys, then merges the provided object.
+`Replace()` prepares the new payload before clearing the current one. If reading or merging the input throws, the current payload is preserved. A non-extensible payload rejects a replacement that would add properties.
 
 ```js
 payload.Replace({ key4: 'value4' })
 ```
-
-This is functionally equivalent to calling:
-
-```js
-payload.Reset().Merge({ key4: 'value4' })
-```
-
-
 
 ### Resetting Keys
 
@@ -193,7 +194,7 @@ payload.Reset().Merge({ key4: 'value4' })
 payload.Reset()
 ```
 
-Removes all keys and values from the instance.
+Removes all own properties from the instance, including non-enumerable and symbol properties. If any own property is non-configurable, `Reset()` and `Replace()` throw before removing any properties.
 
 ```js
 payload.Reset()
@@ -217,6 +218,10 @@ console.log(payload.title)
 
 Lorry automatically protects its internal methods from being overwritten thanks to a proxy-based guard system.
 
+On subclass instances, the proxy also protects methods inherited from Lorry and intermediate subclasses.
+
+Methods are bound to their instance when read, so you can extract a method and call it on its own.
+
 If you attempt to overwrite a method name (like `Merge` or `Reset`), a warning is logged when `verbose` or `errorLogging` is enabled.
 
 ---
@@ -235,6 +240,8 @@ payload.Throw(message, name, level)
 ```
 
 Lorry simplifies structured error handling using the `Throw()` method.
+
+For an unknown numeric status, `Throw()` keeps the supplied code and uses the 500 entry from the [bundled error catalog](src/errors.js) for any omitted name or message.
 
 Examples:
 
@@ -280,6 +287,7 @@ The `Flash()` method is used to set, retrieve, or store temporary messages on th
 ```js
 payload.Flash(title, message, fields)
 payload.Flash(message)
+payload.Flash(message, fields)
 payload.Flash(fields)
 payload.Flash()  // retrieves from session (if configured)
 ```
@@ -366,8 +374,10 @@ Once retrieved, the flash is deleted from the session automatically.
 #### Notes
 
 - All parameters (`title` , `message`, and `fields`) are optional.
-- When a `session` is provided, the flash is persisted under `session.flash[id]`.
-- If no `session` is configured, the flash remains attached to the current instance only.
+- When a `session` is provided, the flash is persisted as an own property under `session.flash[id]`.
+- Only a call with no arguments reads from the session. Without a session, it leaves the local flash as-is.
+- Explicit empty strings and whitespace-only strings are stored as supplied.
+- When setting a session-backed flash, `payload.flash` and the in-memory session slot share the same object.
 - Method returns the Lorry instance, allowing chaining (e.g. `.Flash(...).Merge(...).Throw(...)`).
 
 ---
@@ -529,11 +539,19 @@ Each property contains structured data for use in templates or logs.
 
 ## What’s New in This Version
 
+### 1.10.1
+
+- Hardened deep merging so it only recurses into own destination data properties and skips reserved prototype keys. Merge preserves caller input and rolls back its earlier property writes on failure.
+- `Replace()` prepares the new payload before clearing existing data. `Reset()` clears configurable own properties, including non-enumerable and symbol properties.
+- Chained methods retain the protected instance. The proxy also protects methods inherited by subclasses.
+- `Flash()` retrieves a session message only when called without arguments. Explicit blank messages can be stored, and a sessionless read preserves the current flash.
+
+### 1.10.0
+
 This release introduces several key improvements and internal rewrites:
 
 1. **Proxy Protection:**  
    Prevents overwriting, redefining, or deleting built-in methods.  
-   Safe to assign arbitrary keys without fear of collisions.
 
 2. **Session-Aware Flash:**  
    Flash messages can now persist between requests via an Express session using the new `session` and `id` options.

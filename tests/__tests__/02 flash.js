@@ -17,6 +17,20 @@ describe('Flash', () => {
 		expect(lorry.flash).toEqual({title: 'title', message: 'message'})
 	})
 
+	it('leaves a fresh payload without a flash on a sessionless read', () => {
+		lorry.Flash()
+
+		expect(lorry.flash).toBeUndefined()
+	})
+
+	it('preserves an existing flash on a sessionless read', () => {
+		lorry.Flash('Saved', 'Draft saved')
+		const flash = lorry.flash
+		lorry.Flash()
+
+		expect(lorry.flash).toBe(flash)
+	})
+
 	it('should return "this" after setting flash', () => {
 		const response = lorry.Flash('title', 'message')
 		expect(response).toEqual(lorry);
@@ -74,6 +88,35 @@ it('sets flash with (fields) only', () => {
 })
 
 describe('session integration (single-slot per id)', () => {
+	it('ignores an inherited session slot and stores an own slot', () => {
+		const inherited = { notice: { message: 'Inherited' } }
+		const session = { flash: Object.create(inherited) }
+		const payload = new Lorry({}, { session, id: 'notice' })
+
+		payload.Flash()
+		expect(payload.flash).toBeUndefined()
+		payload.Flash('Own')
+		expect(Object.hasOwn(session.flash, 'notice')).toBe(true)
+		payload.Flash()
+		expect(payload.flash).toEqual({ message: 'Own' })
+		expect(Object.hasOwn(session.flash, 'notice')).toBe(false)
+		expect(inherited.notice).toEqual({ message: 'Inherited' })
+	})
+
+	it.each(['', '  '])('stores and consumes explicitly blank text (%j)', text => {
+		const session = {}
+		const writer = new Lorry({}, { session })
+		const reader = new Lorry({}, { session })
+		const expected = { title: text, message: text, type: 'info' }
+
+		writer.Flash(text, text, { type: 'info' })
+		expect(session.flash.default).toEqual(expected)
+
+		reader.Flash()
+		expect(reader.flash).toEqual(expected)
+		expect(session.flash.default).toBeUndefined()
+	})
+
 	it('writes to session under default id and consumes on next Flash()', () => {
 		const session = {}
 		const w = new Lorry({}, { session })         // default id: 'default'
@@ -114,6 +157,13 @@ describe('session integration (single-slot per id)', () => {
 })
 
 describe('verbose output shape (JSON.stringify payload)', () => {
+	it('keeps the flash when verbose logging cannot serialize it', () => {
+		const payload = new Lorry({}, { verbose: true })
+		payload.Flash('Saved', { count: 1n })
+
+		expect(payload.flash).toEqual({ message: 'Saved', count: 1n })
+		expect(console.log).toHaveBeenCalledWith(' › Flash › [unserializable data]')
+	})
 	
 	it('logs stringified flash when verbose=true', () => {
 		const l = new Lorry({}, { name: 'MyLorry', verbose: true })

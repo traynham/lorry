@@ -118,9 +118,42 @@ describe('Protected proxy traps', () => {
 	const l = new Lorry({}, { verbose: true })
 	// Ensure calling methods works (private #OPT access) and returns the proxy for chaining
 	const chained = l.Flash('t', 'm').Merge({ a: 1 }).Throw(400, 'bad')
-	expect(chained).toEqual(l)              // identity stays as proxy
+	expect(chained).toBe(l)
+	Reflect.set(chained, 'Merge', 'blocked')
+	expect(typeof chained.Merge).toBe('function')
 	expect(l.flash).toEqual({ title: 't', message: 'm' })
 	expect(l.a).toBe(1)
 	expect(l.err).toMatchObject({ code: 400 })
+  })
+
+  test('reads a non-configurable, non-writable function as defined', () => {
+	const payload = new Lorry()
+	const callback = () => 'done'
+	Object.defineProperty(payload, 'callback', { value: callback })
+
+	expect(payload.callback).toBe(callback)
+	expect(payload.callback()).toBe('done')
+  })
+
+  test('protects Lorry and intermediate subclass methods through the proxy', () => {
+	const format = Symbol('format')
+	class Formatter extends Lorry {
+		[format]() {
+			return 'formatted'
+		}
+	}
+	class Report extends Formatter {}
+	const payload = new Report()
+
+	payload.Merge = 'blocked'
+	Object.defineProperty(payload, 'Reset', { value: 'blocked', configurable: true })
+	Reflect.deleteProperty(payload, 'Flash')
+	payload[format] = 'blocked'
+
+	expect(Object.keys(payload)).toEqual([])
+	expect(payload.Merge({ title: 'Draft' })).toBe(payload)
+	expect(typeof payload.Reset).toBe('function')
+	expect(typeof payload.Flash).toBe('function')
+	expect(payload[format]()).toBe('formatted')
   })
 })
