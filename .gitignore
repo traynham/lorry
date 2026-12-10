@@ -3,3 +3,5 @@
 package-lock.json
 /node_modules
 /tests/coverage
+/_backstage
+AGENTS.md
